@@ -9,6 +9,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.checkpoint.memory import MemorySaver
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 # ==========================================
 # 1. SETUP & PATH RESOLUTION
@@ -27,37 +28,21 @@ class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
 # ==========================================
-# 2. FACTORY INITIALIZATION: AGENT REASONER LLM
+# 2. GEMINI AGENT REASONER LLM
 # ==========================================
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+if not GEMINI_API_KEY:
+    raise ValueError("Missing GEMINI_API_KEY or GOOGLE_API_KEY in .env")
 
-AGENT_LLM_SETTING = os.getenv("Agent_llm", "OLLAMA").strip().upper()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-pro-preview").strip()
 
-if AGENT_LLM_SETTING == "OPENAI":
-    print("🤖 Brain Mode: Utilizing Cloud OpenAI Reasoner (gpt-4o)...")
-    from langchain_openai import ChatOpenAI
-    llm = ChatOpenAI(model="gpt-4o", temperature=0)
+print(f"🤖 Brain Mode: Utilizing Gemini ({GEMINI_MODEL})...")
 
-elif AGENT_LLM_SETTING == "DEEPSEEK":
-    print("🐳 Brain Mode: Utilizing Flagship DeepSeek Cloud Reasoner (deepseek-v4-pro)...")
-    from langchain_openai import ChatOpenAI
-    
-    # Fully updated to match 2026 DeepSeek API parameters and endpoint contracts
-    llm = ChatOpenAI(
-        model="deepseek-v4-flash",                           # deepseek-v4-flash, deepseek-v4-pro
-        temperature=0,
-        openai_api_key=os.getenv("DEEPSEEK_API_KEY"),
-        base_url="https://api.deepseek.com",     # Fixed connection string url endpoint
-        max_tokens=2048,                                   # Gives the deep reasoner plenty of output runway
-        # extra_body={
-        #     "thinking": {"type": "enabled"},              # Activates DeepSeek Deep-Thinking mode
-        #     "reasoning_effort": "high"                     # Drives maximal reasoning depth for logic maps
-        # }
-    )
-
-else:  # FALLBACK / DEFAULT RUNNER MODE
-    print("🤗 Brain Mode: Local Fallback Activated. Binding Local Ollama (qwen2.5:7b)...")
-    from langchain_community.chat_models import ChatOllama
-    llm = ChatOllama(model="qwen2.5:7b", temperature=0, num_predict=1024)
+llm = ChatGoogleGenerativeAI(
+    model=GEMINI_MODEL,
+    api_key=GEMINI_API_KEY,
+    temperature=0,
+)
 
 fde_tools = [query_telemetry_db, fetch_corridor_conditions, search_compliance_sop]
 llm_with_tools = llm.bind_tools(fde_tools)
@@ -86,7 +71,7 @@ fde_agent = graph_builder.compile(checkpointer=MemorySaver())
 if __name__ == "__main__":
     print("\n" + "="*55)
     print("🚀 FDE Supply Chain Orchestrator State Machine Online")
-    print(f"   Configured Execution: [LLM: {AGENT_LLM_SETTING}] -> [Embeddings: {os.getenv('Embeddings_model', 'LOCAL')}]")
+    print(f"   Configured Execution: [LLM: Gemini - {GEMINI_MODEL}]")
     print("="*55 + "\n")
     
     # Load the business-structured system prompt from the external file
@@ -101,14 +86,28 @@ if __name__ == "__main__":
     system_prompt = SystemMessage(content=system_instructions)
     
     thread_config = {"configurable": {"thread_id": "production_test_1"}}
-    fde_agent.invoke({"messages": [system_prompt]}, config=thread_config)
-    
+    first_turn = True
+
     while True:
-        user_input = input("\nDispatcher > ")
-        if user_input.lower() in ['exit', 'quit']:
+        user_input = input("\nDispatcher > ").strip()
+
+        if user_input.lower() in ["exit", "quit"]:
             break
-            
-        events = fde_agent.stream({"messages": [("user", user_input)]}, config=thread_config, stream_mode="updates")
+
+        if not user_input:
+            continue
+
+        messages = [("user", user_input)]
+
+        if first_turn:
+            messages.insert(0, system_prompt)
+
+        events = fde_agent.stream(
+            {"messages": messages},
+            config=thread_config,
+            stream_mode="updates",
+        )
+
         for event in events:
             for node_name, node_state in event.items():
                 if node_name == "tools":
@@ -117,3 +116,5 @@ if __name__ == "__main__":
                     latest_msg = node_state["messages"][-1]
                     if latest_msg.content:
                         print(f"\n🤖 FDE Agent:\n{latest_msg.content}")
+
+        first_turn = False
