@@ -1,0 +1,18 @@
+#API Keys for the Gemini and Pinecone APIs
+Gemini_API_KEY=
+PINECONE_API_KEY=
+
+#----dsetting---
+Embeddings_MODEL=
+
+# SQL Database Credentials for the Admin
+SQL_ADMIN_USER=sa
+SQL_ADMIN_PASSWORD=
+
+#SQL Datebae Credentials for the Agent
+SQL_AGENT_USER=
+SQL_AGENT_PASSWORD=
+
+#Database SQL Setting
+SQL_SERVER_HOST=
+SQL_SERVER_PORT=
