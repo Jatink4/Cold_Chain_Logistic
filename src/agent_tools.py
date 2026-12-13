@@ -5,40 +5,20 @@ from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 
+from pinecone import Pinecone
 from langchain_core.tools import tool
-from langchain_openai import OpenAIEmbeddings
-from langchain_pinecone import PineconeVectorStore
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
 # ==========================================
 # 1. ENVIRONMENT & DYNAMIC INDEX ATTACHMENT
 # ==========================================
 script_dir = Path(__file__).resolve().parent
-project_root = script_dir.parent  
+project_root = script_dir.parent
 
 load_dotenv(dotenv_path=project_root / ".env")
 
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-
-
-def get_cached_huggingface_embeddings(model_name: str):
-    """
-    Loads and locks the HuggingFace model weights into the machine's global RAM.
-    If called again during any subsequent script rerun, it returns instantly.
-    """
-    import streamlit as st
-    
-    # We wrap the inner call with st.cache_resource dynamically 
-    @st.cache_resource(show_spinner=False)
-    def _load_model(name: str):
-        print(f"🧠 MEMORY SEED: Permanently caching local model [{name}] in global RAM...")
-        from langchain_huggingface import HuggingFaceEmbeddings
-        return HuggingFaceEmbeddings(
-            model_name=name,
-            model_kwargs={'device': 'cpu'}
-        )
-    return _load_model(model_name)
-
-EMBEDDINGS_MODEL_SETTING = os.getenv("Embeddings_model", "LOCAL").strip().upper()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 
 db_host = os.getenv("SQL_SERVER_HOST", "localhost")
 db_port = os.getenv("SQL_SERVER_PORT", "1433")
@@ -48,30 +28,22 @@ db_password = os.getenv("SQL_AGENT_PASSWORD")
 if not PINECONE_API_KEY:
     raise ValueError("CRITICAL: Ensure PINECONE_API_KEY is present in your active .env profile.")
 
-if EMBEDDINGS_MODEL_SETTING == "OPENAI":
-    print("🤖 Mode: Connecting to Cloud OpenAI Index (1536 Dim Space)...")
-    embeddings = OpenAIEmbeddings()
-    INDEX_NAME = "fde-sop-index-openai"
-else :
-    local_model_target = os.getenv("Local_Embedding_Model", "BAAI/bge-m3").strip()
-    
-    print(f"🤗 Mode: Connecting to Local Fallback [{local_model_target}] Index (1024 Dim Space)...")
+if not GEMINI_API_KEY:
+    raise ValueError("CRITICAL: Ensure GEMINI_API_KEY or GOOGLE_API_KEY is present in your active .env profile.")
 
-    try:
-        import streamlit as st
-        if st.runtime.exists():
-            embeddings = get_cached_huggingface_embeddings(local_model_target)
-        else:
-            from langchain_huggingface import HuggingFaceEmbeddings
-            embeddings = HuggingFaceEmbeddings(model_name=local_model_target, model_kwargs={'device': 'cpu'})
-    except ImportError:
-        from langchain_huggingface import HuggingFaceEmbeddings
-        embeddings = HuggingFaceEmbeddings(model_name=local_model_target, model_kwargs={'device': 'cpu'})
+print("🤖 Mode: Connecting to Gemini API Index (768 Dim Space)...")
 
-    INDEX_NAME = "fde-sop-index-local"
+embeddings = GoogleGenerativeAIEmbeddings(
+    model="gemini-embedding-001",
+    google_api_key=GEMINI_API_KEY,
+    task_type="RETRIEVAL_QUERY",
+    output_dimensionality=768,
+)
 
-vector_store = PineconeVectorStore(index_name=INDEX_NAME, embedding=embeddings)
-retriever = vector_store.as_retriever(search_kwargs={"k": 2})
+INDEX_NAME = "fde-sop-index-gemini"
+
+pc = Pinecone(api_key=PINECONE_API_KEY)
+index_client = pc.Index(INDEX_NAME)
 
 # ==========================================
 # 2. CORE FDE AGENT TOOLS
@@ -97,25 +69,25 @@ def query_telemetry_db(sql_query: str) -> str:
         )
 
     params = urllib.parse.quote_plus(connection_string)
-    
+
     engine = create_engine(f"mssql+pyodbc:///?odbc_connect={params}")
-    
+
     try:
         if not sql_query.strip().upper().startswith("SELECT"):
             return "SECURITY BLOCK: Only SELECT operations are authorized on this view."
-            
+
         with engine.connect() as conn:
             cursor = conn.execute(text(sql_query))
             columns = list(cursor.keys())
             rows = cursor.fetchmany(10)
-            
+
             if not rows:
                 return "No records matched the query criteria."
-                
+
             formatted_output = f"COLUMNS: {', '.join(columns)}\n"
             for row in rows:
                 formatted_output += str(tuple(row)) + "\n"
-                
+
             return formatted_output
     except Exception as e:
         return f"Database Error: {str(e)}"
@@ -130,14 +102,14 @@ def fetch_corridor_conditions(latitude: float, longitude: float) -> str:
         url = f"https://api.open-meteo.com/v1/forecast?latitude={latitude}&longitude={longitude}&current_weather=true"
         response = requests.get(url, timeout=6)
         response.raise_for_status()
-        
+
         payload = response.json().get("current_weather", {})
         temp = payload.get("temperature", "N/A")
         wind = payload.get("windspeed", 0.0)
-        
+
         congestion_index = 8.5 if wind > 10.0 else 2.5
         status_note = "High Transit Disruption" if wind > 10.0 else "Corridor Normal"
-        
+
         return (
             f"--- LIVE CORRIDOR TELEMETRY ---\n"
             f"Target GPS: {latitude}, {longitude}\n"
@@ -155,13 +127,27 @@ def search_compliance_sop(query: str) -> str:
     Use this to retrieve regulatory thresholds, cold-chain breach mitigations, and rerouting rules.
     """
     try:
-        matched_docs = retriever.invoke(query)
+        query_vector = embeddings.embed_query(query)
+        response = index_client.query(
+            vector=query_vector,
+            top_k=2,
+            include_metadata=True,
+        )
+        matched_docs = response.matches
+
         if not matched_docs:
             return "No matching compliance clauses found."
-            
-        formatted_context = "\n\n".join(
-            [f"[Source: {doc.metadata.get('source_file', 'SOP')} | Format: {doc.metadata.get('file_format', 'RAW')}]\n{doc.page_content}" for doc in matched_docs]
-        )
+
+        formatted_context_parts = []
+        for match in matched_docs:
+            metadata = match.metadata or {}
+            formatted_context_parts.append(
+                f"[Source: {metadata.get('source_file', 'SOP')} | "
+                f"Format: {metadata.get('file_format', 'RAW')}]\n"
+                f"{metadata.get('text', '')}"
+            )
+
+        formatted_context = "\n\n".join(formatted_context_parts)
         return f"--- COMPLIANCE SOP CONTEXT ---\n{formatted_context}\n------------------------------"
     except Exception as e:
         return f"Vector Store Retrieval Error: {str(e)}"
@@ -172,9 +158,9 @@ def search_compliance_sop(query: str) -> str:
 if __name__ == "__main__":
     print("\n--- Testing Tool 1: SQL Telemetry View ---")
     print(query_telemetry_db.invoke("SELECT TOP 2 Latitude, Longitude, Current_Temperature_C FROM FDE_VIEWS.VW_ACTIVE_FLEET"))
-    
+
     print("\n--- Testing Tool 2: Live Corridor API ---")
     print(fetch_corridor_conditions.invoke({"latitude": 33.77, "longitude": -118.19}))
-    
+
     print("\n--- Testing Tool 3: Pinecone Vector Retrieval ---")
     print(search_compliance_sop.invoke("What are the temperature rules for fresh perishables?"))
