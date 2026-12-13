@@ -7,8 +7,7 @@ import pandas as pd
 import pypdf  
 
 from pinecone import Pinecone, ServerlessSpec
-from langchain_openai import OpenAIEmbeddings
-from langchain_pinecone import PineconeVectorStore
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 
@@ -43,25 +42,23 @@ if HASH_CACHE_FILE.exists():
 # ==========================================
 # 2. DYNAMIC ENVIRONMENT ROUTING
 # ==========================================
-EMBEDDINGS_MODEL_SETTING = os.getenv("Embeddings_model", "LOCAL").strip().upper()
+EMBEDDINGS_MODEL= os.getenv("Embeddings_model").strip().upper()
 
-if EMBEDDINGS_MODEL_SETTING == "OPENAI":
-    print("🤖 Mode: Utilizing Cloud OpenAI Embeddings (1536 Dim)...")
-    embeddings = OpenAIEmbeddings()
-    INDEX_NAME = "fde-sop-index-openai"  # Isolated OpenAI Index
-    TARGET_DIMENSION = 1536
-else:
-    # Read the explicit model identifier casing string from the .env parameters
-    local_model_target = os.getenv("Local_Embedding_Model", "BAAI/bge-m3").strip()
-    
-    print(f"🤗 Mode: Local Fallback Settings Activated. Launching [{local_model_target}] (1024 Dim)...")
-    from langchain_huggingface import HuggingFaceEmbeddings
-    embeddings = HuggingFaceEmbeddings(
-        model_name=local_model_target,   # Passes parameter dynamically
-        model_kwargs={'device': 'cpu'}
+if EMBEDDINGS_MODEL== "GEMINI":
+    print("🤖 Mode: Gemini API Embeddings...")
+    gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not gemini_api_key:
+        raise ValueError("Missing GEMINI_API_KEY or GOOGLE_API_KEY in .env")
+
+    embeddings = GoogleGenerativeAIEmbeddings(
+        model="gemini-embedding-001",
+        google_api_key=gemini_api_key,
+        task_type="RETRIEVAL_DOCUMENT",
+        output_dimensionality=768,
     )
-    INDEX_NAME = "fde-sop-index-local"   # Isolated Local Model Index
-    TARGET_DIMENSION = 1024              # Standard width for BGE-M3
+    INDEX_NAME = "fde-sop-index-gemini"
+    TARGET_DIMENSION = 768
+
 
 # ==========================================
 # 3. PINECONE PROVISIONING
@@ -89,7 +86,6 @@ if INDEX_NAME not in existing_indexes:
     )
 
 index_client = pc.Index(INDEX_NAME)
-vector_store = PineconeVectorStore(index_name=INDEX_NAME, embedding=embeddings)
 
 # ==========================================
 # 4. ROBUST POLYMORPHIC PARSER
@@ -219,7 +215,22 @@ for file_name, file_path in current_files.items():
         for i in range(0, total_chunks, batch_size):
             batch_docs = chunks[i : i + batch_size]
             batch_ids = explicit_ids[i : i + batch_size]
-            vector_store.add_documents(documents=batch_docs, ids=batch_ids)
+
+            texts = [doc.page_content for doc in batch_docs]
+            batch_vectors = embeddings.embed_documents(texts)
+
+            records = []
+            for doc, vector_id, values in zip(batch_docs, batch_ids, batch_vectors):
+                metadata = dict(doc.metadata)
+                metadata["text"] = doc.page_content
+
+                records.append({
+                    "id": vector_id,
+                    "values": values,
+                    "metadata": metadata,
+                })
+
+            index_client.upsert(vectors=records)
             
     except Exception as e:
         print(f"❌ Error during ingestion of {file_name}: {e}")
